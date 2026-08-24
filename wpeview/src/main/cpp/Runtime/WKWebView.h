@@ -26,6 +26,7 @@
 #include "JNI/JNI.h"
 #include "Renderer.h"
 
+#include <string>
 #include <vector>
 
 DECLARE_JNI_CLASS_SIGNATURE(JNIWKWebView, "org/wpewebkit/wpe/WKWebView");
@@ -45,6 +46,7 @@ public:
     ~WKWebView() override { close(); }
 
     void close() noexcept;
+    void removeIsolatedBridge() noexcept;
 
     float deviceScale() const noexcept { return m_deviceScale; }
     WebKitWebView* webView() const noexcept { return m_webView; }
@@ -66,6 +68,11 @@ private:
 
     WPEAndroidViewBackend* m_viewBackend = nullptr;
     WebKitWebView* m_webView = nullptr;
+    WebKitUserContentManager* m_userContentManager = nullptr;
+    WebKitUserScript* m_isolatedUserScript = nullptr;
+    gulong m_isolatedMessageSignal = 0;
+    std::string m_isolatedWorldName;
+    std::string m_isolatedHandlerName;
     std::vector<gulong> m_signalHandlers;
     bool m_isFullscreenRequested = false;
     bool m_isHeadless = false;

@@ -36,15 +36,17 @@ def installGitHook = tasks.register("installGitHook") {
     }
 }
 
-gradle.afterProject { project ->
-    project.tasks.all { task ->
-        def lowerName = task.name.toLowerCase()
-        if ((task.group != "help") &&
-            (lowerName.indexOf("clean") < 0) &&
-            (lowerName != "wrapper") &&
-            (lowerName != "installqatools") &&
-            (lowerName != "installgithook")) {
-            task.dependsOn(installGitHook)
+if (providers.gradleProperty("wpeInstallDeveloperHooks").orNull == "true") {
+    gradle.afterProject { project ->
+        project.tasks.all { task ->
+            def lowerName = task.name.toLowerCase()
+            if ((task.group != "help") &&
+                (lowerName.indexOf("clean") < 0) &&
+                (lowerName != "wrapper") &&
+                (lowerName != "installqatools") &&
+                (lowerName != "installgithook")) {
+                task.dependsOn(installGitHook)
+            }
         }
     }
 }

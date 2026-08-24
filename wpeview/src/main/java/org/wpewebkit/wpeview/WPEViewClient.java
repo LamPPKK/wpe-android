@@ -27,6 +27,25 @@ import androidx.annotation.NonNull;
 
 public class WPEViewClient {
     /**
+     * Give the host application a chance to handle or block a navigation before WebKit starts it.
+     * Returning {@code true} cancels the WebKit navigation; returning {@code false} allows it.
+     *
+     * <p>The callback is emitted for main-frame, subframe and new-window navigation policy
+     * decisions. A host that hands non-web schemes to another application should require a user
+     * gesture and reject redirects.</p>
+     *
+     * @param view The WPEView that is initiating the callback.
+     * @param request The navigation request.
+     * @param isRedirect Whether this navigation follows a redirect.
+     * @param hasUserGesture Whether this navigation was triggered by a user gesture.
+     * @return {@code true} when the host handled or blocked the navigation.
+     */
+    public boolean shouldOverrideUrlLoading(@NonNull WPEView view, @NonNull WPEResourceRequest request,
+                                            boolean isRedirect, boolean hasUserGesture) {
+        return false;
+    }
+
+    /**
      * Notify the host application that a page has started loading. This method
      * is called once for each main frame load so a page with iframes or
      * framesets will call onPageStarted one time for the main frame. This also

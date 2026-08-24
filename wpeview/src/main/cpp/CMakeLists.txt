@@ -25,6 +25,9 @@ endif()
 
 function(target_configure_quality TARGET_NAME)
     set_target_properties(${TARGET_NAME} PROPERTIES CXX_STANDARD 17 CXX_EXTENSIONS OFF)
+    target_link_options(
+        ${TARGET_NAME}
+        PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,-z,common-page-size=16384")
     if(CLANG_TIDY_EXE)
         set_target_properties(${TARGET_NAME} PROPERTIES CXX_CLANG_TIDY "${CLANG_TIDY_EXE}")
     endif()

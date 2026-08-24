@@ -67,6 +67,7 @@ import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * A WKWebView roughly corresponds with a tab in a regular browser UI.
@@ -78,6 +79,12 @@ import java.util.Map;
 @UiThread
 public final class WKWebView {
     private static final String LOGTAG = "WKWebView";
+    private static final int MAX_BRIDGE_SOURCE_BYTES = 256 * 1024;
+    private static final int MAX_FUNCTION_BODY_BYTES = 64 * 1024;
+    private static final int MAX_ARGUMENT_VALUE_BYTES = 16 * 1024;
+    private static final int MAX_ARGUMENTS = 16;
+    private static final Pattern BRIDGE_NAME = Pattern.compile("[A-Za-z][A-Za-z0-9_]{0,63}");
+    private static final Pattern ARGUMENT_NAME = Pattern.compile("[A-Za-z_$][A-Za-z0-9_$]{0,63}");
 
     public static final int LOAD_STARTED = 0;
     public static final int LOAD_REDIRECTED = 1;
@@ -113,6 +120,7 @@ public final class WKWebView {
     private boolean canGoBack = true;
     private boolean canGoForward = true;
     protected boolean ignoreTouchEvents = false;
+    private @Nullable IsolatedScriptMessageCallback isolatedScriptMessageCallback;
 
     private static int kHeadlessWidth = 1080;
     private static int kHeadlessHeight = 2274;
@@ -175,6 +183,7 @@ public final class WKWebView {
         // Make sure that we do not trigger any callbacks after destruction
         wpeChromeClient = null;
         wpeViewClient = null;
+        isolatedScriptMessageCallback = null;
         if (nativePtr != 0) {
             close();
             nativeDestroy(nativePtr);
@@ -241,6 +250,78 @@ public final class WKWebView {
 
     public void evaluateJavascript(@NonNull String script, @Nullable WKCallback<String> callback) {
         nativeEvaluateJavascript(nativePtr, script, callback);
+    }
+
+    @FunctionalInterface
+    public interface IsolatedScriptMessageCallback {
+        void onMessage(@NonNull String message);
+    }
+
+    public boolean installIsolatedBridge(@NonNull String source, @NonNull String worldName,
+                                         @NonNull String handlerName,
+                                         @NonNull IsolatedScriptMessageCallback callback) {
+        requireBoundedUtf8(source, MAX_BRIDGE_SOURCE_BYTES, "Bridge source");
+        requireBridgeName(worldName, "World name");
+        requireBridgeName(handlerName, "Handler name");
+        if (nativePtr == 0)
+            return false;
+        isolatedScriptMessageCallback = callback;
+        boolean installed = nativeInstallIsolatedBridge(nativePtr, source, worldName, handlerName);
+        if (!installed)
+            isolatedScriptMessageCallback = null;
+        return installed;
+    }
+
+    public void removeIsolatedBridge() {
+        if (nativePtr != 0)
+            nativeRemoveIsolatedBridge(nativePtr);
+        isolatedScriptMessageCallback = null;
+    }
+
+    public void callIsolatedJavascriptFunction(@NonNull String body, @NonNull Map<String, String> arguments,
+                                               @NonNull String worldName,
+                                               @Nullable WKCallback<String> callback) {
+        requireBoundedUtf8(body, MAX_FUNCTION_BODY_BYTES, "Function body");
+        requireBridgeName(worldName, "World name");
+        if (arguments.size() > MAX_ARGUMENTS)
+            throw new IllegalArgumentException("Too many isolated-world arguments");
+
+        String[] names = new String[arguments.size()];
+        String[] values = new String[arguments.size()];
+        int index = 0;
+        for (Map.Entry<String, String> entry : arguments.entrySet()) {
+            if (entry.getKey() == null || !ARGUMENT_NAME.matcher(entry.getKey()).matches())
+                throw new IllegalArgumentException("Invalid JavaScript argument name");
+            if (entry.getValue() == null)
+                throw new IllegalArgumentException("JavaScript argument value must not be null");
+            requireBoundedUtf8(entry.getValue(), MAX_ARGUMENT_VALUE_BYTES, "Argument value");
+            names[index] = entry.getKey();
+            values[index] = entry.getValue();
+            index++;
+        }
+        if (nativePtr == 0) {
+            if (callback != null)
+                callback.onResult(null);
+            return;
+        }
+        nativeCallIsolatedJavascriptFunction(nativePtr, body, names, values, worldName, callback);
+    }
+
+    private static void requireBridgeName(@NonNull String value, @NonNull String label) {
+        if (!BRIDGE_NAME.matcher(value).matches())
+            throw new IllegalArgumentException(label + " is invalid");
+    }
+
+    private static void requireBoundedUtf8(@NonNull String value, int maximum, @NonNull String label) {
+        if (value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > maximum)
+            throw new IllegalArgumentException(label + " is too large");
+    }
+
+    @Keep
+    private void onIsolatedScriptMessage(@NonNull String message) {
+        IsolatedScriptMessageCallback current = isolatedScriptMessageCallback;
+        if (current != null)
+            new Handler(Looper.getMainLooper()).post(() -> current.onMessage(message));
     }
 
     public void setTLSErrorsPolicy(int policy) {
@@ -465,6 +546,23 @@ public final class WKWebView {
             if (wpeViewClient != null)
                 wpeViewClient.onPageFinished(wpeView, uri);
             break;
+        }
+    }
+
+    @Keep
+    private boolean onNavigationPolicyDecision(@NonNull String requestUri, @NonNull String requestMethod,
+                                               boolean isRedirect, boolean hasUserGesture) {
+        if (wpeViewClient == null)
+            return true;
+
+        try {
+            PageResourceRequest request = new PageResourceRequest(requestUri, requestMethod, new String[0]);
+            return wpeViewClient.shouldOverrideUrlLoading(wpeView, request, isRedirect, hasUserGesture);
+        } catch (Exception e) {
+            Log.e(LOGTAG,
+                  "Exception thrown while calling WPEViewClient.shouldOverrideUrlLoading(), navigation is blocked",
+                  e);
+            return true;
         }
     }
 
@@ -740,6 +838,12 @@ public final class WKWebView {
     private native void nativeDeleteInputMethodContent(long nativePtr, int offset);
     private native void nativeRequestExitFullscreenMode(long nativePtr);
     private native void nativeEvaluateJavascript(long nativePtr, String script, WKCallback<String> callback);
+    private native boolean nativeInstallIsolatedBridge(long nativePtr, String source, String worldName,
+                                                       String handlerName);
+    private native void nativeRemoveIsolatedBridge(long nativePtr);
+    private native void nativeCallIsolatedJavascriptFunction(long nativePtr, String body, String[] argumentNames,
+                                                             String[] argumentValues, String worldName,
+                                                             WKCallback<String> callback);
     private native void nativeScriptDialogClose(long nativeDialogPtr);
     private native void nativeScriptDialogConfirm(long nativeDialogPtr, boolean confirm, @Nullable String text);
     private native void nativeSetTLSErrorsPolicy(long nativePtr, int policy);

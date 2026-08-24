@@ -29,6 +29,7 @@
 #include "WKWebContext.h"
 
 #include <android/native_window_jni.h>
+#include <cstring>
 #include <libsoup/soup.h>
 #include <unistd.h>
 #include <wpe-android/view-backend.h>
@@ -42,6 +43,59 @@ void handleCommitBuffer(void* context, WPEAndroidBuffer* buffer, int fenceID)
 }
 
 const int httpErrorsStart = 400;
+constexpr size_t maxBridgeSourceBytes = 256 * 1024;
+constexpr size_t maxFunctionBodyBytes = 64 * 1024;
+constexpr size_t maxArgumentValueBytes = 16 * 1024;
+constexpr size_t maxBridgeMessageBytes = 64 * 1024;
+constexpr size_t maxArguments = 16;
+constexpr size_t maxNavigationURIBytes = 8 * 1024;
+constexpr size_t maxNavigationMethodBytes = 16;
+
+bool isBridgeName(const char* value) noexcept
+{
+    if (!value || !g_ascii_isalpha(*value))
+        return false;
+    size_t length = 1;
+    for (const char* current = value + 1; *current; ++current, ++length) {
+        if (length >= 64 || (!g_ascii_isalnum(*current) && *current != '_'))
+            return false;
+    }
+    return length <= 64;
+}
+
+bool isArgumentName(const char* value) noexcept
+{
+    if (!value || (!g_ascii_isalpha(*value) && *value != '_' && *value != '$'))
+        return false;
+    size_t length = 1;
+    for (const char* current = value + 1; *current; ++current, ++length) {
+        if (length >= 64)
+            return false;
+        if (!g_ascii_isalnum(*current) && *current != '_' && *current != '$')
+            return false;
+    }
+    return length <= 64;
+}
+
+bool javaStringToUtf8(JNIEnv* env, jstring input, std::string& output) noexcept
+{
+    if (!env || !input)
+        return false;
+    jsize length = env->GetStringLength(input);
+    const jchar* characters = env->GetStringChars(input, nullptr);
+    if (!characters)
+        return false;
+    GError* error = nullptr;
+    g_autofree gchar* utf8 = g_utf16_to_utf8(
+        reinterpret_cast<const gunichar2*>(characters), length, nullptr, nullptr, &error);
+    env->ReleaseStringChars(input, characters);
+    if (!utf8) {
+        g_clear_error(&error);
+        return false;
+    }
+    output.assign(utf8);
+    return true;
+}
 
 class SslErrorHandler final {
 public:
@@ -197,6 +251,46 @@ public:
     static gboolean onDecidePolicy(WKWebView* wkWebView, WebKitPolicyDecision* decision,
         WebKitPolicyDecisionType decisionType, WebKitWebView* /*webView*/) noexcept
     {
+        if (decisionType == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION
+            || decisionType == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+            auto* navigationDecision = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
+            auto* navigationAction = webkit_navigation_policy_decision_get_navigation_action(navigationDecision);
+            auto* request = navigationAction ? webkit_navigation_action_get_request(navigationAction) : nullptr;
+            const char* requestURI = request ? webkit_uri_request_get_uri(request) : nullptr;
+            const void* uriTerminator
+                = requestURI ? memchr(requestURI, '\0', maxNavigationURIBytes + 1) : nullptr;
+            if (!uriTerminator || uriTerminator == requestURI) {
+                webkit_policy_decision_ignore(decision);
+                return TRUE;
+            }
+
+            const char* requestMethod = request ? webkit_uri_request_get_http_method(request) : nullptr;
+            if (!requestMethod || !*requestMethod) {
+                requestMethod = "GET";
+            } else if (!memchr(requestMethod, '\0', maxNavigationMethodBytes + 1)) {
+                webkit_policy_decision_ignore(decision);
+                return TRUE;
+            }
+            auto javaRequestURI = JNI::String(requestURI);
+            auto javaRequestMethod = JNI::String(requestMethod);
+            bool shouldOverride = true;
+            try {
+                shouldOverride = getJNIPageCache().m_onNavigationPolicyDecision.invoke(
+                    wkWebView->m_webViewJavaInstance.get(), static_cast<jstring>(javaRequestURI),
+                    static_cast<jstring>(javaRequestMethod),
+                    static_cast<jboolean>(navigationAction && webkit_navigation_action_is_redirect(navigationAction)),
+                    static_cast<jboolean>(
+                        navigationAction && webkit_navigation_action_is_user_gesture(navigationAction)));
+            } catch (const std::exception& ex) {
+                Logging::logError("Cannot send the navigation policy decision to Java runtime (%s)", ex.what());
+            }
+            if (shouldOverride) {
+                webkit_policy_decision_ignore(decision);
+                return TRUE;
+            }
+            return FALSE;
+        }
+
         if (decisionType != WEBKIT_POLICY_DECISION_TYPE_RESPONSE)
             return FALSE;
         auto* responseDecision = WEBKIT_RESPONSE_POLICY_DECISION(decision);
@@ -337,6 +431,22 @@ public:
 
     void onInputMethodContextOut(jobject obj) const noexcept { callJavaMethod(m_onInputMethodContextOut, obj); }
 
+    static void onIsolatedScriptMessage(WebKitUserContentManager*, WebKitJavascriptResult* result,
+        WKWebView* wkWebView) noexcept
+    {
+        if (!result || !wkWebView)
+            return;
+        JSCValue* value = webkit_javascript_result_get_js_value(result);
+        if (!value || !jsc_value_is_string(value))
+            return;
+        g_autofree gchar* message = jsc_value_to_string(value);
+        if (!message || strlen(message) > maxBridgeMessageBytes)
+            return;
+        auto javaMessage = JNI::String(message);
+        callJavaMethod(getJNIPageCache().m_onIsolatedScriptMessage, wkWebView->m_webViewJavaInstance.get(),
+            static_cast<jstring>(javaMessage));
+    }
+
     static void onEvaluateJavascriptReady(WebKitWebView* webView, GAsyncResult* result, JNIWKCallback callback) noexcept
     {
         GError* error = nullptr;
@@ -365,6 +475,33 @@ public:
         }
     }
 
+    static void onCallIsolatedJavascriptReady(
+        WebKitWebView* webView, GAsyncResult* result, JNIWKCallback callback) noexcept
+    {
+        GError* error = nullptr;
+        JSCValue* value = webkit_web_view_call_async_javascript_function_finish(webView, result, &error);
+        if (value == nullptr) {
+            g_clear_error(&error);
+            WKCallback::onStringResult(callback, nullptr);
+        } else {
+            JSCException* exception = jsc_context_get_exception(jsc_value_get_context(value));
+            if (exception != nullptr || jsc_value_is_null(value) == TRUE || jsc_value_is_undefined(value) == TRUE) {
+                WKCallback::onStringResult(callback, JNI::String("null"));
+            } else {
+                g_autofree gchar* stringValue = jsc_value_to_json(value, 0);
+                WKCallback::onStringResult(callback, JNI::String(stringValue));
+            }
+            g_object_unref(value);
+        }
+
+        try {
+            JNIEnv* env = JNI::getCurrentThreadJNIEnv();
+            env->DeleteGlobalRef(callback);
+        } catch (const std::exception& ex) {
+            Logging::logError("Failed to release isolated-world WKCallback reference (%s)", ex.what());
+        }
+    }
+
 private:
     template <typename T, typename... Args>
     static void callJavaMethod(const JNI::Method<T> method, jobject obj, Args&&... args) noexcept
@@ -388,6 +525,8 @@ private:
     const JNI::Method<jboolean(jstring, jstring, jintArray, jlong)> m_onReceivedSslError;
     const JNI::Method<void()> m_onEnterFullscreenMode;
     const JNI::Method<void()> m_onExitFullscreenMode;
+    const JNI::Method<void(jstring)> m_onIsolatedScriptMessage;
+    const JNI::Method<jboolean(jstring, jstring, jboolean, jboolean)> m_onNavigationPolicyDecision;
     const JNI::Method<void(jstring, jstring, jstringArray, jstring, jint, jstringArray)> m_onReceivedHttpError;
     // NOLINTEND(cppcoreguidelines-avoid-const-or-ref-data-members)
 
@@ -415,6 +554,11 @@ private:
     static void nativeRequestExitFullscreenMode(JNIEnv* env, jobject obj, jlong wkWebViewPtr) noexcept;
     static void nativeEvaluateJavascript(
         JNIEnv* env, jobject obj, jlong wkWebViewPtr, jstring script, JNIWKCallback callback) noexcept;
+    static jboolean nativeInstallIsolatedBridge(JNIEnv* env, jobject obj, jlong wkWebViewPtr, jstring source,
+        jstring worldName, jstring handlerName) noexcept;
+    static void nativeRemoveIsolatedBridge(JNIEnv* env, jobject obj, jlong wkWebViewPtr) noexcept;
+    static void nativeCallIsolatedJavascriptFunction(JNIEnv* env, jobject obj, jlong wkWebViewPtr, jstring body,
+        jstringArray argumentNames, jstringArray argumentValues, jstring worldName, JNIWKCallback callback) noexcept;
     static void nativeScriptDialogClose(JNIEnv* env, jobject obj, jlong dialogPtr) noexcept;
     static void nativeScriptDialogConfirm(
         JNIEnv* env, jobject obj, jlong dialogPtr, jboolean confirm, jstring text) noexcept;
@@ -443,6 +587,9 @@ JNIWKWebViewCache::JNIWKWebViewCache()
     , m_onReceivedSslError(getMethod<jboolean(jstring, jstring, jintArray, jlong)>("onReceivedSslError"))
     , m_onEnterFullscreenMode(getMethod<void()>("onEnterFullscreenMode"))
     , m_onExitFullscreenMode(getMethod<void()>("onExitFullscreenMode"))
+    , m_onIsolatedScriptMessage(getMethod<void(jstring)>("onIsolatedScriptMessage"))
+    , m_onNavigationPolicyDecision(
+          getMethod<jboolean(jstring, jstring, jboolean, jboolean)>("onNavigationPolicyDecision"))
     , m_onReceivedHttpError(
           getMethod<void(jstring, jstring, jstringArray, jstring, jint, jstringArray)>("onReceivedHttpError"))
 {
@@ -474,6 +621,12 @@ JNIWKWebViewCache::JNIWKWebViewCache()
             "nativeRequestExitFullscreenMode", JNIWKWebViewCache::nativeRequestExitFullscreenMode),
         JNI::NativeMethod<void(jlong, jstring, JNIWKCallback)>(
             "nativeEvaluateJavascript", JNIWKWebViewCache::nativeEvaluateJavascript),
+        JNI::NativeMethod<jboolean(jlong, jstring, jstring, jstring)>(
+            "nativeInstallIsolatedBridge", JNIWKWebViewCache::nativeInstallIsolatedBridge),
+        JNI::NativeMethod<void(jlong)>(
+            "nativeRemoveIsolatedBridge", JNIWKWebViewCache::nativeRemoveIsolatedBridge),
+        JNI::NativeMethod<void(jlong, jstring, jstringArray, jstringArray, jstring, JNIWKCallback)>(
+            "nativeCallIsolatedJavascriptFunction", JNIWKWebViewCache::nativeCallIsolatedJavascriptFunction),
         JNI::NativeMethod<void(jlong)>("nativeScriptDialogClose", JNIWKWebViewCache::nativeScriptDialogClose),
         JNI::NativeMethod<void(jlong, jboolean, jstring)>(
             "nativeScriptDialogConfirm", JNIWKWebViewCache::nativeScriptDialogConfirm),
@@ -720,6 +873,116 @@ void JNIWKWebViewCache::nativeEvaluateJavascript(
     }
 }
 
+jboolean JNIWKWebViewCache::nativeInstallIsolatedBridge(JNIEnv* env, jobject /*obj*/, jlong wkWebViewPtr,
+    jstring source, jstring worldName, jstring handlerName) noexcept
+{
+    auto* wkWebView = reinterpret_cast<WKWebView*>(wkWebViewPtr); // NOLINT(performance-no-int-to-ptr)
+    if (!wkWebView || !wkWebView->m_userContentManager)
+        return JNI_FALSE;
+
+    std::string sourceUtf8;
+    std::string worldUtf8;
+    std::string handlerUtf8;
+    if (!javaStringToUtf8(env, source, sourceUtf8) || !javaStringToUtf8(env, worldName, worldUtf8)
+        || !javaStringToUtf8(env, handlerName, handlerUtf8) || sourceUtf8.size() > maxBridgeSourceBytes
+        || !isBridgeName(worldUtf8.c_str()) || !isBridgeName(handlerUtf8.c_str()))
+        return JNI_FALSE;
+
+    wkWebView->removeIsolatedBridge();
+    g_autofree gchar* signalName = g_strdup_printf("script-message-received::%s", handlerUtf8.c_str());
+    gulong signal = g_signal_connect(wkWebView->m_userContentManager, signalName,
+        G_CALLBACK(JNIWKWebViewCache::onIsolatedScriptMessage), wkWebView);
+    if (!signal || !webkit_user_content_manager_register_script_message_handler_in_world(
+                       wkWebView->m_userContentManager, handlerUtf8.c_str(), worldUtf8.c_str())) {
+        if (signal)
+            g_signal_handler_disconnect(wkWebView->m_userContentManager, signal);
+        return JNI_FALSE;
+    }
+
+    const gchar* allowedSchemes[] = {"http://*/*", "https://*/*", nullptr};
+    WebKitUserScript* script = webkit_user_script_new_for_world(sourceUtf8.c_str(),
+        WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, worldUtf8.c_str(),
+        allowedSchemes, nullptr);
+    if (!script) {
+        g_signal_handler_disconnect(wkWebView->m_userContentManager, signal);
+        webkit_user_content_manager_unregister_script_message_handler_in_world(
+            wkWebView->m_userContentManager, handlerUtf8.c_str(), worldUtf8.c_str());
+        return JNI_FALSE;
+    }
+
+    webkit_user_content_manager_add_script(wkWebView->m_userContentManager, script);
+    wkWebView->m_isolatedUserScript = script;
+    wkWebView->m_isolatedMessageSignal = signal;
+    wkWebView->m_isolatedWorldName = worldUtf8;
+    wkWebView->m_isolatedHandlerName = handlerUtf8;
+    return JNI_TRUE;
+}
+
+void JNIWKWebViewCache::nativeRemoveIsolatedBridge(
+    JNIEnv* /*env*/, jobject /*obj*/, jlong wkWebViewPtr) noexcept
+{
+    auto* wkWebView = reinterpret_cast<WKWebView*>(wkWebViewPtr); // NOLINT(performance-no-int-to-ptr)
+    if (wkWebView)
+        wkWebView->removeIsolatedBridge();
+}
+
+void JNIWKWebViewCache::nativeCallIsolatedJavascriptFunction(JNIEnv* env, jobject /*obj*/, jlong wkWebViewPtr,
+    jstring body, jstringArray argumentNames, jstringArray argumentValues, jstring worldName,
+    JNIWKCallback callback) noexcept
+{
+    auto reject = [callback]() {
+        if (callback)
+            WKCallback::onStringResult(callback, nullptr);
+    };
+    auto* wkWebView = reinterpret_cast<WKWebView*>(wkWebViewPtr); // NOLINT(performance-no-int-to-ptr)
+    if (!wkWebView || !wkWebView->m_webView || !wkWebView->m_isolatedUserScript || !argumentNames
+        || !argumentValues) {
+        reject();
+        return;
+    }
+
+    std::string bodyUtf8;
+    std::string worldUtf8;
+    jsize nameCount = env->GetArrayLength(argumentNames);
+    jsize valueCount = env->GetArrayLength(argumentValues);
+    if (!javaStringToUtf8(env, body, bodyUtf8) || !javaStringToUtf8(env, worldName, worldUtf8)
+        || bodyUtf8.size() > maxFunctionBodyBytes || worldUtf8 != wkWebView->m_isolatedWorldName
+        || nameCount != valueCount || nameCount < 0 || static_cast<size_t>(nameCount) > maxArguments) {
+        reject();
+        return;
+    }
+
+    GVariantBuilder builder;
+    g_variant_builder_init(&builder, G_VARIANT_TYPE_VARDICT);
+    for (jsize index = 0; index < nameCount; ++index) {
+        auto name = static_cast<jstring>(
+            env->GetObjectArrayElement(reinterpret_cast<jobjectArray>(argumentNames), index));
+        auto value = static_cast<jstring>(
+            env->GetObjectArrayElement(reinterpret_cast<jobjectArray>(argumentValues), index));
+        std::string nameUtf8;
+        std::string valueUtf8;
+        bool valid = javaStringToUtf8(env, name, nameUtf8) && javaStringToUtf8(env, value, valueUtf8)
+            && isArgumentName(nameUtf8.c_str()) && valueUtf8.size() <= maxArgumentValueBytes;
+        env->DeleteLocalRef(name);
+        env->DeleteLocalRef(value);
+        if (!valid) {
+            g_variant_builder_clear(&builder);
+            reject();
+            return;
+        }
+        g_variant_builder_add(&builder, "{sv}", nameUtf8.c_str(), g_variant_new_string(valueUtf8.c_str()));
+    }
+    g_autoptr(GVariant) arguments = g_variant_ref_sink(g_variant_builder_end(&builder));
+    JNIWKCallback globalCallback
+        = callback ? reinterpret_cast<JNIWKCallback>(env->NewGlobalRef(callback)) : nullptr;
+    if (callback && !globalCallback)
+        return;
+    webkit_web_view_call_async_javascript_function(wkWebView->m_webView, bodyUtf8.c_str(), -1, arguments,
+        worldUtf8.c_str(), "xanh-browser-wpe://isolated-bridge", nullptr,
+        globalCallback ? reinterpret_cast<GAsyncReadyCallback>(onCallIsolatedJavascriptReady) : nullptr,
+        globalCallback);
+}
+
 void JNIWKWebViewCache::nativeScriptDialogClose(JNIEnv* /*env*/, jobject /*obj*/, jlong dialogPtr) noexcept
 {
     Logging::logDebug("WKWebView::nativeScriptDialogClose() [tid %d]", gettid());
@@ -798,8 +1061,10 @@ WKWebView::WKWebView(JNIEnv* env, JNIWKWebView jniWKWebView, WKWebContext* wkWeb
 
     gboolean const automationMode = wkWebContext->automationMode() ? TRUE : FALSE;
 
+    m_userContentManager = webkit_user_content_manager_new();
     m_webView = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "backend", viewBackend, "web-context",
-        wkWebContext->webContext(), "is-controlled-by-automation", automationMode, nullptr));
+        wkWebContext->webContext(), "user-content-manager", m_userContentManager, "is-controlled-by-automation",
+        automationMode, nullptr));
     webkit_web_view_set_input_method_context(m_webView, m_inputMethodContext.webKitInputMethodContext());
 
     m_signalHandlers.push_back(
@@ -830,6 +1095,7 @@ WKWebView::WKWebView(JNIEnv* env, JNIWKWebView jniWKWebView, WKWebContext* wkWeb
 
 void WKWebView::close() noexcept
 {
+    removeIsolatedBridge();
     if (m_webView != nullptr) {
         // Ensure that renderer is destroyed first so that all pending commits will be cleared before page is gone
         m_renderer.reset();
@@ -846,6 +1112,28 @@ void WKWebView::close() noexcept
         g_object_unref(m_webView);
         m_webView = nullptr;
     }
+    g_clear_object(&m_userContentManager);
+}
+
+void WKWebView::removeIsolatedBridge() noexcept
+{
+    if (!m_userContentManager)
+        return;
+    if (m_isolatedMessageSignal) {
+        g_signal_handler_disconnect(m_userContentManager, m_isolatedMessageSignal);
+        m_isolatedMessageSignal = 0;
+    }
+    if (!m_isolatedHandlerName.empty() && !m_isolatedWorldName.empty()) {
+        webkit_user_content_manager_unregister_script_message_handler_in_world(
+            m_userContentManager, m_isolatedHandlerName.c_str(), m_isolatedWorldName.c_str());
+    }
+    if (m_isolatedUserScript) {
+        webkit_user_content_manager_remove_script(m_userContentManager, m_isolatedUserScript);
+        webkit_user_script_unref(m_isolatedUserScript);
+        m_isolatedUserScript = nullptr;
+    }
+    m_isolatedWorldName.clear();
+    m_isolatedHandlerName.clear();
 }
 
 void WKWebView::onInputMethodContextIn() noexcept

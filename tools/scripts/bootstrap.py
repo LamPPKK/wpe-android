@@ -81,10 +81,12 @@ from urllib.request import urlretrieve
 
 class Bootstrap:
     default_arch = "arm64"
-    default_version = "2.50.6"
+    default_version = "2.52.6"
 
     _cerbero_origin = "https://github.com/Igalia/wpe-android-cerbero.git"
-    _cerbero_branch = "main"
+    _cerbero_revision = "5e73f46751c7f7a4c7200ca0c86d950982db5ea6"
+    _pinned_wpewebkit_version = "2.52.6"
+    _wpewebkit_checksum = "b2bafef2751625b7fdf530f230ff0f542ff0eeba3590c3a989d931b2a55c858e"
 
     _packages_url_template = "https://wpewebkit.org/android/bootstrap/{version}/{filename}"
     _devel_package_name_template = "wpewebkit-android-{arch}-{version}.tar.xz"
@@ -232,22 +234,62 @@ class Bootstrap:
             raise Exception("Illegal configuration: build mode is not specified")
 
         if os.path.isdir(self._cerbero_root_dir):
-            print("Updating Cerbero git repository...")
-            subprocess.check_call(
-                ["git", "reset", "--hard", f"origin/{self._cerbero_branch}"], cwd=self._cerbero_root_dir)
-            subprocess.check_call(["git", "pull", "origin", self._cerbero_branch], cwd=self._cerbero_root_dir)
+            revision = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=self._cerbero_root_dir, encoding="utf-8").strip()
+            if revision != self._cerbero_revision:
+                raise RuntimeError(
+                    f"Cerbero checkout must remain pinned to {self._cerbero_revision}; found {revision}")
         else:
-            print("Cloning Cerbero git repository...")
+            print("Cloning pinned Cerbero git repository...")
             os.makedirs(self._project_build_dir, exist_ok=True)
-            subprocess.check_call(["git", "clone", "--branch", self._cerbero_branch,
-                                  self._cerbero_origin, "cerbero"], cwd=self._project_build_dir)
+            subprocess.check_call(
+                ["git", "clone", "--no-checkout", self._cerbero_origin, "cerbero"], cwd=self._project_build_dir)
+            subprocess.check_call(
+                ["git", "checkout", "--detach", self._cerbero_revision], cwd=self._cerbero_root_dir)
+
+        self._patch_pinned_cerbero()
 
         try:
-            subprocess.check_call(self._cerbero_command_args + ["bootstrap"])
+            subprocess.check_call(self._cerbero_command_args + ["bootstrap", "--system=no"])
         except subprocess.CalledProcessError as e:
             sys.exit(e)
         if self._debug:
             self._patch_wpewebkit_recipe_for_debug_build()
+
+    def _patch_pinned_cerbero(self):
+        replacements = {
+            os.path.join("recipes", "wpewebkit.recipe"): [
+                ("version = '2.51.93'", f"version = '{self._pinned_wpewebkit_version}'"),
+                ("1916e4605281faf2b241d8053b06c3678bc1ac234fc0fe543f3a0e729aecfa61",
+                 self._wpewebkit_checksum),
+            ],
+            os.path.join("packages", "wpewebkit.package"): [
+                ("version = '2.51.93'", f"version = '{self._pinned_wpewebkit_version}'"),
+            ],
+            os.path.join("packages", "wpewebkit-core.package"): [
+                ("version = '2.51.93'", f"version = '{self._pinned_wpewebkit_version}'"),
+            ],
+            os.path.join("config", "android.config"): [
+                ("-Wl,--warn-shared-textrel,--undefined-version '",
+                 "-Wl,--warn-shared-textrel,--undefined-version "
+                 "-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 '"),
+            ],
+        }
+        for relative_path, edits in replacements.items():
+            path = os.path.join(self._cerbero_root_dir, relative_path)
+            with open(path, encoding="utf-8") as source_file:
+                contents = source_file.read()
+            changed = False
+            for original, replacement in edits:
+                if replacement in contents:
+                    continue
+                if contents.count(original) != 1:
+                    raise RuntimeError(f"Pinned Cerbero input drifted: {relative_path}")
+                contents = contents.replace(original, replacement, 1)
+                changed = True
+            if changed:
+                with open(path, "w", encoding="utf-8", newline="") as source_file:
+                    source_file.write(contents)
 
     def build_deps(self):
         if not self._build:
@@ -517,7 +559,8 @@ class Bootstrap:
             self.ensure_cerbero()
             version = self.build_deps()
         else:
-            self.download_all_packages(version)
+            raise RuntimeError(
+                "No official WPE Android bootstrap package exists for 2.52.6; rerun with --build on Linux")
         self.extract_deps(version)
         self.install_deps()
 

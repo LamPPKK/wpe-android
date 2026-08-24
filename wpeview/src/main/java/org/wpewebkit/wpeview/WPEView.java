@@ -38,6 +38,8 @@ import org.wpewebkit.wpe.WKCallback;
 import org.wpewebkit.wpe.WKRuntime;
 import org.wpewebkit.wpe.WKWebView;
 
+import java.util.Map;
+
 /**
  * WPEView wraps WPE WebKit browser engine in a reusable Android library.
  * WPEView serves a similar purpose as the Android built-in WebView and tries to mimic
@@ -268,6 +270,37 @@ public class WPEView extends FrameLayout {
      */
     public void evaluateJavascript(@NonNull String script, @Nullable WPECallback<String> resultCallback) {
         wkWebView.evaluateJavascript(script, WKCallback.fromWPECallback(resultCallback));
+    }
+
+    /** Receives string messages from a named, isolated WebKit script world. */
+    @FunctionalInterface
+    public interface IsolatedScriptMessageCallback {
+        void onMessage(@NonNull String message);
+    }
+
+    /**
+     * Installs one document-start, main-frame-only script and message handler in a named world.
+     * A view intentionally supports one bridge at a time so embedders cannot accidentally leave
+     * privileged handlers registered across feature lifecycles.
+     */
+    public boolean installIsolatedBridge(@NonNull String source, @NonNull String worldName,
+                                         @NonNull String handlerName,
+                                         @NonNull IsolatedScriptMessageCallback callback) {
+        return wkWebView.installIsolatedBridge(source, worldName, handlerName, callback::onMessage);
+    }
+
+    /** Removes the isolated script and message handler, if one is installed. */
+    public void removeIsolatedBridge() { wkWebView.removeIsolatedBridge(); }
+
+    /**
+     * Calls a JavaScript function body in the installed isolated world. Arguments are transferred
+     * as WebKit typed strings rather than interpolated into source code.
+     */
+    public void callIsolatedJavascriptFunction(@NonNull String body, @NonNull Map<String, String> arguments,
+                                               @NonNull String worldName,
+                                               @Nullable WPECallback<String> resultCallback) {
+        wkWebView.callIsolatedJavascriptFunction(
+            body, arguments, worldName, WKCallback.fromWPECallback(resultCallback));
     }
 
     /**
